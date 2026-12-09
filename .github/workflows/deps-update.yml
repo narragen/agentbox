@@ -1,0 +1,151 @@
+# Automated dependency updates: check the pins, bump every outdated one on its own
+# branch, verify it with the full CI bar, and open a PR only if verification passed.
+# Humans merge. Design and decisions: docs/decisions.md.
+# Trigger by hand with: gh workflow run deps-update.yml
+name: deps-update
+
+on:
+  schedule:
+    - cron: "0 6 * * *" # daily, before working hours UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the deps/<KEY> branches
+  pull-requests: write # open and update the PRs
+
+# A scheduled run and a manual dispatch must not race on the same branches.
+concurrency:
+  group: deps-update
+  cancel-in-progress: false
+
+jobs:
+  # Read-only: report every pin's status and derive the matrix of outdated ones.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      count: ${{ steps.matrix.outputs.count }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the pins
+        # scripts/versions.sh picks this up: authenticated GitHub API lookups
+        # (1000 req/h per repo instead of 60 unauthenticated).
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/versions.sh --json > versions.json
+      - name: Write the pin report
+        run: |
+          {
+            echo "### Dependency check"
+            echo
+            echo '| key | pinned | latest | status |'
+            echo '| --- | --- | --- | --- |'
+            jq -r '.[] | "| \(.key) | \(.pinned) | \(.latest // "-") | \(.status) |"' versions.json
+          } >> "$GITHUB_SUMMARY"
+      - name: Build the bump matrix
+        id: matrix
+        run: |
+          # One cell per outdated dep; the other statuses stay out: manual is bumped by
+          # hand, waiting may become bumpable once the MCR image exists, failed lookups
+          # are transient and retried tomorrow. (publish derives "major" itself from
+          # old vs new — one predicate, one place.)
+          count="$(jq '[.[] | select(.status == "update")] | length' versions.json)"
+          matrix="$(jq -c '{include: [
+            .[] | select(.status == "update")
+              | {key: .key, old: .pinned, new: .latest}
+          ]}' versions.json)"
+          {
+            echo "count=$count"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+
+  # One cell per outdated dep: bump it, verify it, open its PR. A failed verification
+  # fails the cell — the run goes red (GitHub's default failure email) and no PR is
+  # opened for that bump.
+  bump:
+    needs: check
+    # check.result == 'success': a failed check must not reach fromJSON('') below
+    # (count is '' then, and '' != '0' alone would run bump on a broken matrix).
+    if: needs.check.result == 'success' && needs.check.outputs.count != '0'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # one broken dep must not cancel the others' verification
+      matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
+    env:
+      KEY: ${{ matrix.key }}
+      NEW: ${{ matrix.new }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prepare the deps/<KEY> branch
+        id: prepare
+        # Prints the new version on stdout, or nothing when there is nothing to do
+        # (the pin is current, or an open PR already proposes it).
+        run: |
+          new="$(scripts/deps-update.sh prepare "$KEY" "$NEW")"
+          if [ -n "$new" ]; then echo "prepared=1" >> "$GITHUB_OUTPUT"; fi
+      # The verification steps mirror .github/workflows/test.yml exactly. Their
+      # `if` has no always()/failure(), so a skipped prepare (nothing to do) or a
+      # failed step before them skips the rest — publish included.
+      - name: shellcheck
+        if: steps.prepare.outputs.prepared == '1'
+        run: |
+          shellcheck -x -s bash -S warning \
+            bin/agentbox lib/common.sh install.sh scripts/update.sh scripts/versions.sh \
+            scripts/deps-update.sh scripts/source-for.sh \
+            image/entrypoint.sh image/agentbox-deps image/zshrc image/guard-git-worktree.sh \
+            image/deps.d/*.sh image/Dockerfile tests/*.sh
+      - name: host tests
+        if: steps.prepare.outputs.prepared == '1'
+        run: bash tests/run-all.sh
+      - name: build image
+        if: steps.prepare.outputs.prepared == '1'
+        run: bin/agentbox build
+      - name: integration test
+        if: steps.prepare.outputs.prepared == '1'
+        run: bash tests/integration.sh
+      - name: Open or update the PR
+        if: steps.prepare.outputs.prepared == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/deps-update.sh publish "$KEY" "$NEW"
+      - name: Record the outcome
+        if: always() # a failed cell still reports; the rows form the run's outcome table
+        env:
+          JOB_OUTCOME: ${{ job.status }}
+          PREPARED: ${{ steps.prepare.outputs.prepared }}
+          OLD_PIN: ${{ matrix.old }}
+          NEW_PIN: ${{ matrix.new }}
+        run: |
+          # job.status is the aggregate status when this always() step starts:
+          # a failed prepare is a failure, not a no-op. "nothing to do" labels
+          # only a successful run where prepare found nothing to bump.
+          outcome="$JOB_OUTCOME"
+          if [ "$outcome" = success ] && [ "$PREPARED" != "1" ]; then outcome="nothing to do"; fi
+          {
+            echo "| dependency | bump | outcome |"
+            echo "| --- | --- | --- |"
+            echo "| $KEY | \`$OLD_PIN\` -> \`$NEW_PIN\` | $outcome |"
+          } >> "$GITHUB_SUMMARY"
+
+  # Post-mortem: always runs, fails the run when a bump failed (redundant with the
+  # matrix failure, but names it in one place).
+  report:
+    needs: [check, bump]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize
+        env:
+          CHECK_RESULT: ${{ needs.check.result }}
+          BUMP_RESULT: ${{ needs.bump.result }}
+        run: |
+          case "$CHECK_RESULT/$BUMP_RESULT" in
+            success/success | success/skipped)
+              echo "✅ Dependency update run finished with no verification failures." >> "$GITHUB_SUMMARY" ;;
+            cancelled/* | */cancelled)
+              # A manual cancel is not a verification failure; it must not email as one.
+              echo "⚠️ Run was cancelled — no verification failures recorded." >> "$GITHUB_SUMMARY" ;;
+            *)
+              echo "❌ One or more bumps failed verification — no PR was opened for them. Each bump job's table above shows its outcome; the next run retries." >> "$GITHUB_SUMMARY"
+              exit 1 ;;
+          esac
