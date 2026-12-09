@@ -16,6 +16,7 @@ jobs:
         run: |
           shellcheck -x -s bash -S warning \
             bin/agentbox lib/common.sh install.sh scripts/update.sh scripts/versions.sh \
+            scripts/deps-update.sh scripts/source-for.sh \
             image/entrypoint.sh image/agentbox-deps image/zshrc image/guard-git-worktree.sh \
             image/deps.d/*.sh image/deps.d/lib.bash tests/*.sh
       - name: host tests

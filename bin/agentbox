@@ -52,7 +52,9 @@ Commands (DIR defaults to the current directory):
   init [DIR]         Create DIR/.agentbox/ with example config files.
   clean [-y] [DIR]   Delete DIR's box: its volumes (agent logins, history, installed
                      dependencies) and its project image.
-  versions [--apply] Check the pinned tool versions against upstream.
+  versions [--apply|--json]
+                      Check the pinned tool versions against upstream. --json prints
+                      one JSON object per pin instead of the human-readable table.
   update [--no-build] [--force]
                       Pull the latest agentbox from the remote, reinstall, and
                       rebuild the image. For major version bumps, shows breaking

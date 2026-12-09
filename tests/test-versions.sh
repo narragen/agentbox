@@ -14,6 +14,7 @@ STUB="$TMP/stub"; mkdir -p "$STUB"
 cat > "$STUB/curl" <<'EOF2'
 #!/usr/bin/env bash
 url="${!#}"
+[ -n "${CURL_LOG:-}" ] && printf '%s\n' "$*" >> "$CURL_LOG"
 case "${STUB_MODE:-ok}" in
   fail) exit 22 ;;
   empty) echo '{}'; exit 0 ;;
@@ -46,6 +47,8 @@ PRE_COMMIT_VERSION=1.0.0
 EOF2
 }
 upd() { PATH="$STUB:$PATH" AGENTBOX_VERSIONS_FILE="$V" bash "$SCRIPT" "$@" 2>&1; }
+# --json stdout only: stderr stays separate so jq always sees clean JSON.
+updjson() { PATH="$STUB:$PATH" AGENTBOX_VERSIONS_FILE="$V" bash "$SCRIPT" --json; }
 
 reset_versions
 rc=0; out="$(STUB_MODE=fail upd)" || rc=$?
@@ -81,7 +84,59 @@ assert_contains "Playwright waits for its image" "$out" "waiting (no v2.0.0-nobl
 assert_eq "waiting Playwright pin is not applied" "1.0.0" "$(sed -n 's/^PLAYWRIGHT_VERSION=//p' "$V")"
 assert_eq "other pins still applied" "2.0.0" "$(sed -n 's/^CLAUDE_CODE_VERSION=//p' "$V")"
 
+# --- --json mode: one object per pin, for scripts and CI (deps-update workflow) ---
+reset_versions
+rc=0; out="$(STUB_VERSION=1.0.0 STUB_TAGS='"v1.0.0-noble"' updjson)" || rc=$?
+assert_eq "json: exits 0 when everything is current" 0 "$rc"
+assert_eq "json: one object per pin" "8" "$(jq 'length' <<<"$out")"
+assert_absent "json: no human-readable table" "$out" "KEY PINNED"
+# PLAYWRIGHT_MCP (0.0.1) and UV (0.1.0) are older than the stub's 1.0.0: they report
+# "update", the other four sourced pins report "current".
+assert_eq "json: current pins say current" "4" "$(jq '[.[] | select(.status == "current")] | length' <<<"$out")"
+assert_eq "json: manual pins say manual" "2" "$(jq '[.[] | select(.status == "manual")] | length' <<<"$out")"
+assert_eq "json: manual pins have latest null" "null" "$(jq '.[] | select(.key == "NODE_VERSION") | .latest' <<<"$out")"
+assert_eq "json: manual pins have no source" "" "$(jq -r '.[] | select(.key == "NODE_VERSION") | .source' <<<"$out")"
+assert_eq "json: source is the human-readable one" "npm @anthropic-ai/claude-code" \
+  "$(jq -r '.[] | select(.key == "CLAUDE_CODE_VERSION") | .source' <<<"$out")"
+
+# A CRLF file (macOS checkouts with core.autocrlf=true): keys and pins must not
+# carry the trailing \r.
+printf 'CLAUDE_CODE_VERSION=1.0.0\r\nNODE_VERSION=24\r\n' > "$V"
+out="$(STUB_VERSION=2.0.0 updjson)"
+assert_eq "json: CRLF pin is read clean" "1.0.0" "$(jq -r '.[] | select(.key == "CLAUDE_CODE_VERSION") | .pinned' <<<"$out")"
+assert_eq "json: CRLF file still reports the update" "update" "$(jq -r '.[] | select(.key == "CLAUDE_CODE_VERSION") | .status' <<<"$out")"
+assert_eq "json: CRLF manual pin untouched" "manual" "$(jq -r '.[] | select(.key == "NODE_VERSION") | .status' <<<"$out")"
+reset_versions
+
+rc=0; out="$(STUB_VERSION=2.0.0 STUB_TAGS='"v2.0.0-noble"' updjson)" || rc=$?
+assert_eq "json: exits 0 with updates available" 0 "$rc"
+assert_eq "json: update entries carry old and new" "$(printf '1.0.0\t2.0.0\tupdate')" \
+  "$(jq -r '.[] | select(.key == "CLAUDE_CODE_VERSION") | [.pinned, .latest, .status] | @tsv' <<<"$out")"
+
+reset_versions
+out="$(STUB_VERSION=2.0.0 STUB_TAGS='"v1.0.0-noble"' updjson)"
+assert_eq "json: waiting status for the image gate" "waiting" "$(jq -r '.[] | select(.key == "PLAYWRIGHT_VERSION") | .status' <<<"$out")"
+assert_eq "json: waiting pin keeps its found version" "2.0.0" "$(jq -r '.[] | select(.key == "PLAYWRIGHT_VERSION") | .latest' <<<"$out")"
+
+rc=0; out="$(STUB_MODE=fail updjson)" || rc=$?
+assert_eq "json: lookup failures are data, not an error" 0 "$rc"
+assert_eq "json: failed pins say failed with latest null" "6" "$(jq '[.[] | select(.status == "failed" and .latest == null)] | length' <<<"$out")"
+assert_eq "json: manual pins unaffected by failures" "2" "$(jq '[.[] | select(.status == "manual")] | length' <<<"$out")"
+
+CURL_LOG="$TMP/curl.log" GITHUB_TOKEN=t0ken STUB_VERSION=1.0.0 updjson >/dev/null
+assert_contains "json: GitHub lookups send the token" "$(cat "$TMP/curl.log")" "Authorization: Bearer t0ken"
+: > "$TMP/curl.log"
+# CURL_LOG stays on: without it the stub logs nothing and the next assertion
+# would grep an empty file — green even if the header were always sent.
+CURL_LOG="$TMP/curl.log" STUB_VERSION=1.0.0 updjson >/dev/null
+assert_absent "json: no token header when GITHUB_TOKEN is unset" "$(cat "$TMP/curl.log")" "Authorization:"
+
+rc=0; upd --json --apply >/dev/null 2>&1 || rc=$?
+assert_eq "json: --json and --apply are mutually exclusive" 2 "$rc"
+
 printf 'MYSTERY_VERSION=1\n' >> "$V"
+rc=0; updjson >/dev/null || rc=$?
+assert_eq "json: unknown key still exits 1" 1 "$rc"
 rc=0; out="$(STUB_VERSION=1.0.0 upd)" || rc=$?
 assert_eq "unknown key: exits non-zero" 1 "$rc"
 assert_contains "unknown key is named" "$out" "unknown key 'MYSTERY_VERSION'"
