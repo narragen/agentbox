@@ -48,6 +48,11 @@ lookups (GITHUB_TOKEN: 1000 req/h per repo vs 60 unauthenticated).
 
 ## Common Pitfalls
 
+- GitHub's runners export `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`
+  (and more) in every step. Tests that assert env-dependent output is ABSENT must
+  unset those vars explicitly — an assertion that only passes outside CI is broken
+  (see the run-link test in `test-deps-update.sh`).
+
 - Changing a Dockerfile `ARG` that appears in `versions.env` requires updating the test in `test-config.sh` that validates the correspondence.
 - The `(=|$)` alternation in sed does not work correctly in all sed versions; use `(=.*)?` instead.
 - macOS uses bash 3.2 — avoid bash 5+ features in scripts.

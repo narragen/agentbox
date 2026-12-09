@@ -161,7 +161,11 @@ assert_eq "publish: pushed the branch" "$(git -C "$REPO" rev-parse HEAD)" \
 # --- publish: no run link when not on GitHub ---
 fresh
 prep CLAUDE_CODE_VERSION 2.0.0 >/dev/null
-STUB_DEFAULT_BRANCH=master pub CLAUDE_CODE_VERSION 2.0.0 >/dev/null
+# GitHub's runners export GITHUB_SERVER_URL/GITHUB_REPOSITORY/GITHUB_RUN_ID in
+# every step, so the test must not rely on them being absent: clear them here
+# (this suite passes both inside and outside CI with the explicit unset).
+( unset GITHUB_SERVER_URL GITHUB_REPOSITORY GITHUB_RUN_ID
+  STUB_DEFAULT_BRANCH=master pub CLAUDE_CODE_VERSION 2.0.0 >/dev/null )
 assert_absent "publish: omits the run link outside GitHub" "$(log)" "actions/runs"
 
 # --- publish: minor bump, no MAJOR flag ---
